@@ -12,10 +12,12 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
+import java.time.LocalDate
 import java.util.Random
 import kotlin.math.min
 
@@ -35,33 +37,65 @@ object BitmapRepository {
         return raw.copy(Bitmap.Config.ARGB_8888, false)
     }
 
-    fun saveBitmapToGallery(context: Context, bitmap: Bitmap, title: String): Boolean {
-        val filename = "ArtisanNPR_${title}_${System.currentTimeMillis()}.png"
+    fun saveJpegToGallery(context: Context, bitmap: Bitmap, title: String): Boolean {
+        val filename = "ArtisanNPR_${title}_${System.currentTimeMillis()}.jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ArtisanNPR")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ArtisanNPR")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-
         val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-
+        var uri: Uri? = null
         return try {
-            resolver.openOutputStream(uri)?.use { stream ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            }
+            uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore refused the new image row")
+            val written = resolver.openOutputStream(uri)?.use { stream ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
+            } ?: false
+            check(written) { "JPEG encoder failed" }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
             true
         } catch (e: Exception) {
+            Log.e("BitmapRepository", "Saving $filename failed", e)
+            uri?.let { runCatching { resolver.delete(it, null, null) } }
             false
         }
+    }
+
+    fun readPhotoDate(context: Context, uri: Uri): LocalDate? = try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val exif = ExifInterface(stream)
+            val raw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+            raw?.takeIf { it.length >= 10 }?.let {
+                LocalDate.of(it.substring(0, 4).toInt(), it.substring(5, 7).toInt(), it.substring(8, 10).toInt())
+            }
+        }
+    } catch (e: Exception) {
+        Log.w("BitmapRepository", "No readable photo date in $uri", e)
+        null
+    }
+
+    fun rotated(bitmap: Bitmap, quarterTurns: Int): Bitmap {
+        val turns = ((quarterTurns % 4) + 4) % 4
+        if (turns == 0) return bitmap
+        val matrix = Matrix().apply { postRotate(90f * turns) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    fun pixelsForAnalysis(bitmap: Bitmap, maxSide: Int = 256): IntArray {
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(bitmap.width, bitmap.height))
+        val small = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                bitmap, maxOf(1, (bitmap.width * scale).toInt()), maxOf(1, (bitmap.height * scale).toInt()), true
+            )
+        } else {
+            bitmap
+        }
+        return IntArray(small.width * small.height).also { small.getPixels(it, 0, small.width, 0, 0, small.width, small.height) }
     }
 
     /**

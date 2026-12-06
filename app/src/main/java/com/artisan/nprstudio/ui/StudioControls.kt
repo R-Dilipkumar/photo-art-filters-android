@@ -129,7 +129,8 @@ fun ControlsPanel(
     onPost: (PostPasses) -> Unit,
     onReset: () -> Unit,
     onSurprise: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onFinished: () -> Unit = {}
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     Card(shape = RoundedCornerShape(16.dp), modifier = modifier.fillMaxWidth()) {
@@ -144,7 +145,7 @@ fun ControlsPanel(
             }
             Column(
                 modifier = Modifier
-                    .heightIn(max = 190.dp)
+                    .heightIn(max = 150.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
@@ -157,13 +158,13 @@ fun ControlsPanel(
                         )
                     }
                     for (p in shader.params) {
-                        ParamControl(p, values, colors, onValue, onColor)
+                        ParamControl(p, values, colors, onValue, onColor, onFinished)
                     }
                 } else if (tab == 1) {
-                    LabeledSlider("Strength", finish.strength, 0f..1f) { onFinish(finish.copy(strength = it)) }
-                    LabeledSlider("Brightness", finish.brightness, -0.3f..0.3f) { onFinish(finish.copy(brightness = it)) }
-                    LabeledSlider("Contrast", finish.contrast, 0.5f..1.6f) { onFinish(finish.copy(contrast = it)) }
-                    LabeledSlider("Saturation", finish.saturation, 0f..2f) { onFinish(finish.copy(saturation = it)) }
+                    LabeledSlider("Strength", finish.strength, 0f..1f, onFinished = onFinished) { onFinish(finish.copy(strength = it)) }
+                    LabeledSlider("Brightness", finish.brightness, -0.3f..0.3f, onFinished = onFinished) { onFinish(finish.copy(brightness = it)) }
+                    LabeledSlider("Contrast", finish.contrast, 0.5f..1.6f, onFinished = onFinished) { onFinish(finish.copy(contrast = it)) }
+                    LabeledSlider("Saturation", finish.saturation, 0f..2f, onFinished = onFinished) { onFinish(finish.copy(saturation = it)) }
                     LabeledSwitch("Ink outlines (CPU)", post.inkOutlines) { onPost(post.copy(inkOutlines = it)) }
                     LabeledSwitch("Floyd–Steinberg dither (CPU)", post.dither) { onPost(post.copy(dither = it)) }
                     if (post.dither) {
@@ -183,10 +184,11 @@ private fun ParamControl(
     values: Map<String, Float>,
     colors: Map<String, Int>,
     onValue: (String, Float) -> Unit,
-    onColor: (String, Int) -> Unit
+    onColor: (String, Int) -> Unit,
+    onFinished: () -> Unit
 ) {
     when (p) {
-        is ShaderParam.Slider -> LabeledSlider(p.label, values[p.uniform] ?: p.default, p.min..p.max) {
+        is ShaderParam.Slider -> LabeledSlider(p.label, values[p.uniform] ?: p.default, p.min..p.max, onFinished = onFinished) {
             onValue(p.uniform, it)
         }
         is ShaderParam.Toggle -> LabeledSwitch(p.label, (values[p.uniform] ?: 0f) > 0.5f) {
@@ -243,6 +245,7 @@ private fun LabeledSlider(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     steps: Int = 0,
+    onFinished: () -> Unit = {},
     onChange: (Float) -> Unit
 ) {
     Column {
@@ -250,7 +253,7 @@ private fun LabeledSlider(
             Text(label, style = MaterialTheme.typography.labelMedium)
             Text(formatValue(value, range), style = MaterialTheme.typography.labelSmall)
         }
-        Slider(value = value, onValueChange = onChange, valueRange = range, steps = steps)
+        Slider(value = value, onValueChange = onChange, onValueChangeFinished = onFinished, valueRange = range, steps = steps)
     }
 }
 

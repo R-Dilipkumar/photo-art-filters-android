@@ -6,8 +6,13 @@ import android.opengl.EGLConfig
 import android.opengl.EGLExt
 import android.opengl.GLES30
 import android.opengl.GLUtils
+import android.util.Half
+import com.artisan.nprstudio.lab.UniformKind
+import com.artisan.nprstudio.lab.UniformSet
 import com.artisan.nprstudio.model.Finish
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -38,13 +43,18 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
     }
 
     private val programs = HashMap<String, Program>()
+    private val sequence = Mutex()
     private var vao = 0
     private var srcTex = 0
-    private var dstTex = 0
+    private val stageTex = IntArray(2)
+    private var currentTex = 0
+    private var outputTex = 0
+    private var curveTex = 0
     private var fbo = 0
     private var width = 0
     private var height = 0
-    private var readBuffer: ByteBuffer? = null
+    private var outputWidth = 0
+    private var outputHeight = 0
 
     /** Largest texture side this GPU accepts. 0 until the first [setSource]. */
     @Volatile
@@ -58,14 +68,86 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
             "${bitmap.width}x${bitmap.height} is over GL_MAX_TEXTURE_SIZE ($maxTextureSize)"
         }
         if (srcTex == 0) srcTex = newTexture()
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
-        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
-        GLES30.glTexParameteri(
-            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR
-        )
-        resizeTarget(bitmap.width, bitmap.height)
+        uploadMipmapped(srcTex, bitmap)
+        resizeStages(bitmap.width, bitmap.height)
+        currentTex = srcTex
         checkGl("setSource")
+    }
+
+    suspend fun <T> exclusive(block: suspend GlRenderer.() -> T): T = sequence.withLock { block() }
+
+    suspend fun develop(key: String, fragmentSource: String, uniforms: UniformSet, curveTable: FloatArray, scale: Float? = null) =
+        withContext(glThread) {
+            check(srcTex != 0) { "setSource() must be called first" }
+            uploadCurves(curveTable)
+            val program = program(key, fragmentSource)
+            val target = stageTex[0]
+            drawInto(target, width, height) {
+                bindInput(program, srcTex, width, height, scale)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTex)
+                applyUniforms(program, uniforms)
+            }
+            finishStage(target)
+        }
+
+    suspend fun art(
+        shader: ShaderDef,
+        fragmentSource: String,
+        values: Map<String, Float>,
+        colors: Map<String, Int>,
+        finish: Finish,
+        scale: Float? = null
+    ) = withContext(glThread) {
+        check(srcTex != 0) { "setSource() must be called first" }
+        val program = program(shader.id, fragmentSource)
+        val input = currentTex
+        val target = if (input == stageTex[0]) stageTex[1] else stageTex[0]
+        drawInto(target, width, height) {
+            bindInput(program, input, width, height, scale)
+            applyArtUniforms(program, shader, values, colors, finish)
+        }
+        finishStage(target)
+    }
+
+    suspend fun readStage(): Bitmap = withContext(glThread) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, currentTex, 0
+        )
+        checkFramebuffer()
+        readPixels(width, height)
+    }
+
+    suspend fun replaceStage(bitmap: Bitmap) = withContext(glThread) {
+        require(bitmap.width == width && bitmap.height == height) {
+            "Stage is ${width}x$height, got ${bitmap.width}x${bitmap.height}"
+        }
+        val target = if (currentTex == stageTex[0]) stageTex[1] else stageTex[0]
+        uploadMipmapped(target, bitmap)
+        currentTex = target
+        checkGl("replaceStage")
+    }
+
+    suspend fun finish(
+        key: String,
+        fragmentSource: String,
+        uniforms: UniformSet,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        scale: Float? = null
+    ): Bitmap = withContext(glThread) {
+        check(srcTex != 0) { "setSource() must be called first" }
+        require(canvasWidth in 1..maxTextureSize && canvasHeight in 1..maxTextureSize) {
+            "Output ${canvasWidth}x$canvasHeight is over GL_MAX_TEXTURE_SIZE ($maxTextureSize)"
+        }
+        val program = program(key, fragmentSource)
+        resizeOutput(canvasWidth, canvasHeight)
+        drawInto(outputTex, canvasWidth, canvasHeight) {
+            bindInput(program, currentTex, width, height, scale)
+            applyUniforms(program, uniforms)
+        }
+        readPixels(canvasWidth, canvasHeight)
     }
 
     /**
@@ -81,71 +163,10 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
         colors: Map<String, Int>,
         finish: Finish,
         scale: Float? = null
-    ): Bitmap = withContext(glThread) {
-        check(srcTex != 0) { "setSource() must be called first" }
-        val program = programs.getOrPut(shader.id) {
-            Program(linkProgram(vertexSource, fragmentSource))
-        }
-        fun loc(name: String) = program.locations.getOrPut(name) {
-            GLES30.glGetUniformLocation(program.id, name)
-        }
-
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
-        GLES30.glViewport(0, 0, width, height)
-        GLES30.glUseProgram(program.id)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
-        GLES30.glUniform1i(loc("uTexture"), 0)
-        GLES30.glUniform2f(loc("uTexelSize"), 1f / width, 1f / height)
-        GLES30.glUniform2f(loc("uResolution"), width.toFloat(), height.toFloat())
-        GLES30.glUniform1f(loc("uScale"), scale ?: (maxOf(width, height) / PREVIEW_SIZE))
-        GLES30.glUniform1f(loc("uStrength"), finish.strength)
-        GLES30.glUniform1f(loc("uBrightness"), finish.brightness)
-        GLES30.glUniform1f(loc("uContrast"), finish.contrast)
-        GLES30.glUniform1f(loc("uSaturation"), finish.saturation)
-        for (p in shader.params) {
-            when (p) {
-                is ShaderParam.Slider -> GLES30.glUniform1f(loc(p.uniform), values[p.uniform] ?: p.default)
-                is ShaderParam.Toggle -> GLES30.glUniform1f(
-                    loc(p.uniform), values[p.uniform] ?: if (p.default) 1f else 0f
-                )
-                is ShaderParam.Choice -> GLES30.glUniform1f(
-                    loc(p.uniform), values[p.uniform] ?: p.default.toFloat()
-                )
-                is ShaderParam.ColorPick -> {
-                    val c = colors[p.uniform] ?: p.default
-                    GLES30.glUniform3f(
-                        loc(p.uniform),
-                        ((c shr 16) and 0xFF) / 255f,
-                        ((c shr 8) and 0xFF) / 255f,
-                        (c and 0xFF) / 255f
-                    )
-                }
-            }
-        }
-        GLES30.glBindVertexArray(vao)
-
-        // Draw in bands so no single GPU job runs long enough to trip the driver watchdog.
-        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
-        for (y in 0 until height step BAND_HEIGHT) {
-            GLES30.glScissor(0, y, width, minOf(BAND_HEIGHT, height - y))
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-            GLES30.glFlush()
-        }
-        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
-        GLES30.glBindVertexArray(0)
-        checkGl("draw ${shader.id}")
-
-        // Texture row 0 is the bitmap's top row and glReadPixels row 0 maps back to it,
-        // so the two flips cancel and no flip is needed.
-        val buf = readBuffer!!
-        buf.rewind()
-        GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
-        checkGl("glReadPixels")
-        buf.rewind()
-        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-            copyPixelsFromBuffer(buf)
-        }
+    ): Bitmap {
+        withContext(glThread) { currentTex = srcTex }
+        art(shader, fragmentSource, values, colors, finish, scale)
+        return readStage()
     }
 
     /** Frees GL on its own thread, then stops the thread. Safe to call from onCleared(). */
@@ -155,15 +176,179 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
         executor.shutdown()
     }
 
+    private fun program(key: String, fragmentSource: String): Program =
+        programs.getOrPut(key) {
+            Program(linkProgram(vertexSource, fragmentSource)).also { program ->
+                GLES30.glUseProgram(program.id)
+                GLES30.glUniform1i(GLES30.glGetUniformLocation(program.id, "uTexture"), 0)
+                val curves = GLES30.glGetUniformLocation(program.id, "uCurves")
+                if (curves >= 0) GLES30.glUniform1i(curves, 1)
+            }
+        }
+
+    private fun Program.loc(name: String) = locations.getOrPut(name) { GLES30.glGetUniformLocation(id, name) }
+
+    private fun bindInput(program: Program, input: Int, inputWidth: Int, inputHeight: Int, scale: Float?) {
+        GLES30.glUseProgram(program.id)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, input)
+        GLES30.glUniform2f(program.loc("uTexelSize"), 1f / inputWidth, 1f / inputHeight)
+        GLES30.glUniform2f(program.loc("uResolution"), inputWidth.toFloat(), inputHeight.toFloat())
+        GLES30.glUniform1f(program.loc("uScale"), scale ?: (maxOf(inputWidth, inputHeight) / PREVIEW_SIZE))
+    }
+
+    private fun applyUniforms(program: Program, uniforms: UniformSet) {
+        for (u in uniforms.entries) {
+            val loc = program.loc(u.name)
+            if (loc < 0) continue
+            val d = u.data
+            when (u.kind) {
+                UniformKind.Float1 -> GLES30.glUniform1f(loc, d[0])
+                UniformKind.Float2 -> GLES30.glUniform2f(loc, d[0], d[1])
+                UniformKind.Float3 -> GLES30.glUniform3f(loc, d[0], d[1], d[2])
+                UniformKind.Float4 -> GLES30.glUniform4f(loc, d[0], d[1], d[2], d[3])
+                UniformKind.Mat3 -> GLES30.glUniformMatrix3fv(loc, 1, false, d, 0)
+                UniformKind.Vec3Array -> GLES30.glUniform3fv(loc, d.size / 3, d, 0)
+                UniformKind.FloatArray -> GLES30.glUniform1fv(loc, d.size, d, 0)
+            }
+        }
+    }
+
+    private fun applyArtUniforms(
+        program: Program,
+        shader: ShaderDef,
+        values: Map<String, Float>,
+        colors: Map<String, Int>,
+        finish: Finish
+    ) {
+        GLES30.glUniform1f(program.loc("uStrength"), finish.strength)
+        GLES30.glUniform1f(program.loc("uBrightness"), finish.brightness)
+        GLES30.glUniform1f(program.loc("uContrast"), finish.contrast)
+        GLES30.glUniform1f(program.loc("uSaturation"), finish.saturation)
+        for (p in shader.params) {
+            when (p) {
+                is ShaderParam.Slider -> GLES30.glUniform1f(program.loc(p.uniform), values[p.uniform] ?: p.default)
+                is ShaderParam.Toggle -> GLES30.glUniform1f(
+                    program.loc(p.uniform), values[p.uniform] ?: if (p.default) 1f else 0f
+                )
+                is ShaderParam.Choice -> GLES30.glUniform1f(
+                    program.loc(p.uniform), values[p.uniform] ?: p.default.toFloat()
+                )
+                is ShaderParam.ColorPick -> {
+                    val c = colors[p.uniform] ?: p.default
+                    GLES30.glUniform3f(
+                        program.loc(p.uniform),
+                        ((c shr 16) and 0xFF) / 255f,
+                        ((c shr 8) and 0xFF) / 255f,
+                        (c and 0xFF) / 255f
+                    )
+                }
+            }
+        }
+    }
+
+    private inline fun drawInto(target: Int, targetWidth: Int, targetHeight: Int, setup: () -> Unit) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, target, 0
+        )
+        checkFramebuffer()
+        GLES30.glViewport(0, 0, targetWidth, targetHeight)
+        setup()
+        GLES30.glBindVertexArray(vao)
+
+        // Draw in bands so no single GPU job runs long enough to trip the driver watchdog.
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        for (y in 0 until targetHeight step BAND_HEIGHT) {
+            GLES30.glScissor(0, y, targetWidth, minOf(BAND_HEIGHT, targetHeight - y))
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glFlush()
+        }
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glBindVertexArray(0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        checkGl("draw")
+    }
+
+    private fun finishStage(target: Int) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, target)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        currentTex = target
+        checkGl("mipmap")
+    }
+
+    private fun readPixels(w: Int, h: Int): Bitmap {
+        // Texture row 0 is the bitmap's top row and glReadPixels row 0 maps back to it,
+        // so the two flips cancel and no flip is needed.
+        val buffer = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buffer)
+        checkGl("glReadPixels")
+        buffer.rewind()
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(buffer) }
+    }
+
+    private fun uploadMipmapped(texture: Int, bitmap: Bitmap) {
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+    }
+
+    private fun uploadCurves(table: FloatArray) {
+        val entries = table.size / 4
+        if (curveTex == 0) curveTex = newTexture()
+        val halves = ByteBuffer.allocateDirect(table.size * 2).order(ByteOrder.nativeOrder())
+        for (v in table) halves.putShort(Half.toHalf(v))
+        halves.rewind()
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, entries, 1, 0,
+            GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, halves
+        )
+        checkGl("uploadCurves")
+    }
+
+    private fun resizeStages(w: Int, h: Int) {
+        if (w == width && h == height && stageTex[0] != 0) return
+        for (i in 0..1) {
+            if (stageTex[i] == 0) stageTex[i] = newTexture()
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stageTex[i])
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        }
+        if (fbo == 0) fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
+        width = w
+        height = h
+    }
+
+    private fun resizeOutput(w: Int, h: Int) {
+        if (w == outputWidth && h == outputHeight && outputTex != 0) return
+        if (outputTex == 0) outputTex = newTexture()
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outputTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        outputWidth = w
+        outputHeight = h
+    }
+
+    private fun checkFramebuffer() {
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) { "FBO incomplete: 0x${Integer.toHexString(status)}" }
+    }
+
     private fun ensureEgl() {
         if (context != EGL14.EGL_NO_CONTEXT) return
         try {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             check(display != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay failed" }
             val version = IntArray(2)
-            check(EGL14.eglInitialize(display, version, 0, version, 1)) {
-                "eglInitialize ${eglError()}"
-            }
+            check(EGL14.eglInitialize(display, version, 0, version, 1)) { "eglInitialize ${eglError()}" }
 
             val attribs = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
@@ -176,31 +361,23 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
             )
             val configs = arrayOfNulls<EGLConfig>(1)
             val count = IntArray(1)
-            check(
-                EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0
-            ) { "No ES 3.0 pbuffer config ${eglError()}" }
+            check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0) {
+                "No ES 3.0 pbuffer config ${eglError()}"
+            }
             val eglConfig = configs[0]!!
 
             context = EGL14.eglCreateContext(
-                display,
-                eglConfig,
-                EGL14.EGL_NO_CONTEXT,
-                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
-                0
+                display, eglConfig, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0
             )
             check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext ${eglError()}" }
 
             // 1x1 dummy surface: real output goes to an FBO, so its size never matters.
             surface = EGL14.eglCreatePbufferSurface(
-                display,
-                eglConfig,
-                intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
-                0
+                display, eglConfig, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
             )
             check(surface != EGL14.EGL_NO_SURFACE) { "eglCreatePbufferSurface ${eglError()}" }
-            check(EGL14.eglMakeCurrent(display, surface, surface, context)) {
-                "eglMakeCurrent ${eglError()}"
-            }
+            check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent ${eglError()}" }
 
             val max = IntArray(1)
             GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, max, 0)
@@ -215,9 +392,7 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
 
     private fun releaseEgl() {
         if (display == EGL14.EGL_NO_DISPLAY) return
-        EGL14.eglMakeCurrent(
-            display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
-        )
+        EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
         if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
         // Destroying the context frees every GL object it owns.
         if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
@@ -229,11 +404,16 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
         programs.clear()
         vao = 0
         srcTex = 0
-        dstTex = 0
+        stageTex[0] = 0
+        stageTex[1] = 0
+        currentTex = 0
+        outputTex = 0
+        curveTex = 0
         fbo = 0
         width = 0
         height = 0
-        readBuffer = null
+        outputWidth = 0
+        outputHeight = 0
     }
 
     private fun createQuad(): Int {
@@ -262,28 +442,6 @@ class GlRenderer(private val vertexSource: String) : AutoCloseable {
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glBindVertexArray(0)
         return ids[0]
-    }
-
-    private fun resizeTarget(w: Int, h: Int) {
-        if (w == width && h == height && fbo != 0) return
-        if (dstTex == 0) dstTex = newTexture()
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, dstTex)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
-        )
-        if (fbo == 0) fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, dstTex, 0
-        )
-        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            "FBO incomplete: 0x${Integer.toHexString(status)}"
-        }
-        width = w
-        height = h
-        readBuffer = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
     }
 
     private fun newTexture(): Int {

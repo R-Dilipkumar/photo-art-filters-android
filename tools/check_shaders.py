@@ -122,6 +122,9 @@ def main() -> int:
             per_category[meta["category"]] = per_category.get(meta["category"], 0) + 1
             code = prelude + "\n" + "\n".join(decls) + "\n#line 1\n" + f.read_text(encoding="utf-8") + footer
             jobs.append((f.stem + ".frag", code, problems))
+        for lab in sorted((ASSETS / "lab").glob("*.glsl")):
+            if only in "lab_" + lab.stem:
+                jobs.append(("lab_" + lab.stem + ".frag", prelude + "\n#line 1\n" + lab.read_text(encoding="utf-8"), []))
         for name, code, problems in jobs:
             path = Path(tmp) / name
             path.write_text(code.replace("#version 300 es", "#version 310 es", 1), encoding="utf-8")
@@ -142,8 +145,8 @@ def main() -> int:
                 if r.returncode != 0:
                     # Point errors at the .frag line numbers (thanks to #line 1).
                     print("      " + r.stderr.strip().replace(str(path), name).replace("\n", "\n      "))
-    total = len(files)
-    print(f"\n{total - failed + 1}/{total + 1} compile (incl. vertex shader); {total} shaders")
+    total = len(jobs)
+    print(f"\n{total - failed}/{total} compile (incl. vertex and lab shaders); {len(files)} art shaders")
     for cat in CATEGORIES + sorted(c for c in per_category if c not in CATEGORIES):
         if cat in per_category:
             print(f"  {cat:<14} {per_category[cat]}")

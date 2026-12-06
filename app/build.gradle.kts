@@ -21,8 +21,8 @@ android {
     // 29+: ImageDecoder and MediaStore saving work with no storage permission (see AUDIT.md C4).
     minSdk = 29
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = 2
+    versionName = "2.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -39,6 +39,10 @@ android {
   }
 
   buildTypes {
+    debug {
+      applicationIdSuffix = ".debug"
+      versionNameSuffix = "-debug"
+    }
     release {
       isMinifyEnabled = true
       isShrinkResources = true
