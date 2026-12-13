@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A photo editor for Android with 1,011 one-tap looks.</b> Film stocks, instant prints, 2000s pocket cameras, movie colour grades and quick fixes for dark or blown-out photos, plus 134 art styles that turn a photo into a sketch or painting.<br>
-  Fully offline. No AI models, no accounts, no permissions.
+  Air-gapped by design. No AI models, no accounts, no permissions.
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@
 - **Undo and redo** for every change. **Search** all looks by name, variant or description.
 - Press and hold the picture to compare it with the original.
 - **Save** a full-size JPEG (up to 3200 px on the long side) to `Pictures/ArtisanNPR`. It matches the preview.
-- Works with no internet and asks for no permissions. The APK is about 3 MB.
+- Air-gapped: no network access and no permissions. The APK is about 3 MB.
 
 <p align="center"><img src="docs/images/instant-develop.jpg" width="100%" alt="Four moments of an instant look developing: a dark grey-green print slowly turns into the full colour picture"></p>
 <p align="center"><sub>Instant develop on a POCO X7 Pro: the print starts dark and reaches full colour after about five seconds.</sub></p>
