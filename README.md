@@ -164,7 +164,7 @@ You write one function, `vec3 effect(vec2 uv)`. The shared helpers in [`prelude.
 - Shaking the phone during instant develop only speeds up the animation. Real instant prints should not be shaken while they develop.
 - Needs Android 10 or newer and a GPU with OpenGL ES 3.0 (almost every phone from the last 8+ years).
 - Tested on a POCO X7 Pro (Android 16, Mali-G720 GPU) and the Android emulator. Other phones have not been tried yet.
-- The preview works at up to 1280 px. Export works at up to 3200 px, or the GPU's limit if that is lower.
+- The preview works at up to 1280 px. Export works at up to 3200 px. On a phone whose GPU can't handle that size, saving fails with a message.
 - Ink outlines and Floyd–Steinberg dithering run on the CPU, so they add a little time to each update.
 - The app started from a research blueprint. [`AUDIT.md`](AUDIT.md) records the problems found in it and how they were fixed.
 
